@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check 只检查安装和配置，trial 试发一条，daily 运行完整日报"
+        description: "check 离线检查，relay 仅测试模型，trial 飞书试发一条，daily 完整日报"
         type: choice
-        options: [check, trial, daily]
+        options: [check, relay, trial, daily]
         default: check
         required: true
       model:
@@ -56,7 +56,7 @@ jobs:
           from src.models import Config
 
           mode = os.environ["MODE"]
-          if mode not in {"check", "trial", "daily"}:
+          if mode not in {"check", "relay", "trial", "daily"}:
               raise SystemExit("无效的运行模式")
           config = json.loads(Path("data/config.github.json").read_text())
           config["ai"].update(
@@ -106,8 +106,80 @@ jobs:
               assert asyncio.run(OpenAIClient(cfg.ai).complete("Return JSON", "Test")) == "{}"
           print("离线请求验证通过，未调用真实模型或飞书。")
           PY
+      - name: 单独验证中转站（不采集新闻，不发飞书）
+        if: env.MODE == 'relay' || (github.event_name == 'push' && github.event.before == 'ca18342c5bb13f81b7d043e914f43266aeee9867' && github.run_attempt == '1')
+        timeout-minutes: 3
+        shell: bash
+        env:
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ inputs.model || vars.OPENAI_MODEL || secrets.OPENAI_MODEL }}
+          HORIZON_LWN_FEED: https://lwn.net/headlines/rss
+        run: |
+          .venv/bin/python - <<'PY'
+          import asyncio, json, logging, os
+          from urllib.parse import urlsplit
+          import httpx, openai
+          from src.storage.manager import StorageManager
+          from src.ai.client import OpenAIClient
+
+          # 公开仓库仅输出固定诊断信息。不要打印异常正文、请求头或模型响应。
+          logging.disable(logging.CRITICAL)
+          def stop(message):
+              raise SystemExit("::error::" + message)
+
+          async def probe():
+              for name in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"):
+                  os.environ[name] = os.environ.get(name, "").strip()
+              base, key, model = (os.environ[n] for n in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"))
+              if not base:
+                  stop("未读取到 OPENAI_BASE_URL 仓库密钥。")
+              if not key:
+                  stop("未读取到 OPENAI_API_KEY 仓库密钥。")
+              url = urlsplit(base)
+              if (url.scheme != "https" or not url.hostname or url.username or url.password or
+                      url.query or url.fragment or url.path.rstrip("/").endswith(("/chat/completions", "/responses"))):
+                  stop("OPENAI_BASE_URL 应为 HTTPS API 根地址，通常以 /v1 结尾。")
+              if not model:
+                  print("未设置 OPENAI_MODEL，尝试从中转站的可用模型中选择轻量模型，仅用于本次验证。", flush=True)
+                  async with httpx.AsyncClient(timeout=15, follow_redirects=False) as http:
+                      result = await http.get(base.rstrip("/") + "/models", headers={"Authorization": "Bearer " + key})
+                      if result.status_code != 200:
+                          stop(f"模型列表 HTTP {result.status_code}，请指定 OPENAI_MODEL。")
+                      ids = {row.get("id") for row in result.json()["data"]}
+                  model = next((m for m in ("gpt-4.1-nano", "gpt-4o-mini", "gpt-4.1-mini", "gpt-5-nano", "gpt-5-mini") if m in ids), None)
+                  if not model:
+                      stop("已获得模型列表，请指定 OPENAI_MODEL 后测试。")
+                  os.environ["OPENAI_MODEL"] = model
+                  print("本次临时模型", model, flush=True)
+              else:
+                  print("使用已配置的模型。", flush=True)
+              cfg = StorageManager().load_config()
+              client = OpenAIClient(cfg.ai)
+              client.client = client.client.with_options(max_retries=0, timeout=45.0)
+              async with client.client:
+                  text = await client.complete("Reply with one JSON object only.", 'Return exactly {"ok":true}', max_tokens=512)
+              try:
+                  reply = json.loads(text)
+              except (ValueError, TypeError):
+                  stop("接口返回成功，但缺少可解析的 JSON 内容。")
+              if not isinstance(reply, dict) or reply.get("ok") is not True:
+                  stop("接口已响应，但 JSON 校验未通过。")
+              print("RELAY_OK: Horizon 已收到并验证 Chat Completions JSON 响应。")
+
+          try:
+              asyncio.run(asyncio.wait_for(probe(), timeout=100))
+          except openai.APIStatusError as exc:
+              stop(f"Chat Completions HTTP {exc.status_code}。")
+          except (TimeoutError, openai.APITimeoutError, httpx.TimeoutException):
+              stop("请求超时。")
+          except (openai.APIConnectionError, httpx.RequestError):
+              stop("无法连接中转站，请检查 DNS、HTTPS 证书及访问限制。")
+          except Exception:
+              stop("配置或响应格式异常，请检查 API 根地址和模型设置。")
+          PY
       - name: 运行 Horizon 并核对飞书投递结果
-        if: env.MODE != 'check'
+        if: env.MODE == 'trial' || env.MODE == 'daily'
         shell: bash
         env:
           OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
