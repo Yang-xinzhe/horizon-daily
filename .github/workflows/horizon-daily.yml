@@ -11,6 +11,10 @@ on:
         options: [check, trial, daily]
         default: check
         required: true
+      model:
+        description: "可选：本次使用的模型 ID，留空沿用 OPENAI_MODEL。不要填写密钥。"
+        type: string
+        required: false
   schedule:
     - cron: '37 23 * * *'  # 北京时间每天 07:37，需设置仓库变量 HORIZON_DAILY=true
 
@@ -24,7 +28,7 @@ jobs:
   digest:
     if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.HORIZON_DAILY == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       MODE: ${{ github.event_name == 'schedule' && 'daily' || inputs.mode || 'check' }}
     steps:
@@ -43,51 +47,106 @@ jobs:
           enable-cache: false
       - name: 安装依赖
         run: uv sync --locked
-      - name: 生成并验证中文日报配置
+      - name: 生成日报配置并检查默认来源
         shell: bash
         run: |
           .venv/bin/python - <<'PY'
           import json, os
           from pathlib import Path
           from src.models import Config
+
           mode = os.environ["MODE"]
           if mode not in {"check", "trial", "daily"}:
               raise SystemExit("无效的运行模式")
-          trial = mode == "trial"
           config = json.loads(Path("data/config.github.json").read_text())
-          config["ai"].update(model="deepseek-flash", languages=["zh"], analysis_concurrency=2, enrichment_concurrency=2)
-          src = config["sources"]
-          hn = dict(src["hackernews"], fetch_top_stories=3 if trial else 12, min_score=0 if trial else 50)
-          config["sources"] = {
-              "hackernews": hn,
-              "github": [] if trial else [g for g in src["github"] if g["type"] == "repo_releases"],
-              "rss": [] if trial else [f for f in src["rss"] if f["name"] in {"vLLM Blog", "Semianalysis"}],
-          }
-          config["digest"]["max_items"] = 1 if trial else 6
-          if trial:
+          config["ai"].update(
+              provider="openai", api_key_env="OPENAI_API_KEY",
+              base_url="${OPENAI_BASE_URL}", model="${OPENAI_MODEL}",
+              languages=["zh"], analysis_concurrency=2, enrichment_concurrency=2,
+          )
+          # 正式日报沿用上游选稿规则和配额。仅试发时缩小范围。
+          if mode == "trial":
+              hn = dict(config["sources"]["hackernews"], fetch_top_stories=3, min_score=0)
+              config["sources"] = {"hackernews": hn}
+              config["digest"]["max_items"] = 1
               config["processing"]["profile_settings"]["tech-news"].update(threshold=0, topic_dedup=False)
-          Config.model_validate(config)
+          parsed = Config.model_validate(config)
+          print("采集目标", parsed.sources.enabled_target_counts())
+          for feed in config["sources"].get("rss", []):
+              if feed["name"] == "LWN.net":
+                  feed["url"] = "${HORIZON_LWN_FEED}"
           Path("data/config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2))
-          print("配置校验通过，模式", mode)
           PY
           .venv/bin/horizon --help >/dev/null
+      - name: 离线检查中转站请求格式
+        if: env.MODE == 'check'
+        shell: bash
+        run: |
+          .venv/bin/python - <<'PY'
+          import asyncio, json, os
+          from unittest.mock import patch
+          import httpx
+          from src.storage.manager import StorageManager
+          from src.ai.client import OpenAIClient
+
+          os.environ.update(OPENAI_BASE_URL="https://relay.invalid/v1", OPENAI_MODEL="test-model",
+                            OPENAI_API_KEY="test-only", HORIZON_LWN_FEED="https://lwn.net/headlines/rss")
+          cfg = StorageManager().load_config()
+          assert cfg.digest.max_items is None
+          assert sum(cfg.sources.enabled_target_counts().values()) == 15
+          async def mock_send(self, request, **kwargs):
+              assert str(request.url) == "https://relay.invalid/v1/chat/completions"
+              body = json.loads(request.content)
+              assert body["model"] == "test-model"
+              assert body["response_format"]["type"] == "json_object"
+              return httpx.Response(200, request=request, json={
+                  "id":"test", "object":"chat.completion", "created":1, "model":"test-model",
+                  "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"{}"}}]})
+          with patch.object(httpx.AsyncClient, "send", mock_send):
+              assert asyncio.run(OpenAIClient(cfg.ai).complete("Return JSON", "Test")) == "{}"
+          print("离线请求验证通过，未调用真实模型或飞书。")
+          PY
       - name: 运行 Horizon 并核对飞书投递结果
         if: env.MODE != 'check'
         shell: bash
         env:
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ inputs.model || vars.OPENAI_MODEL || secrets.OPENAI_MODEL }}
+          LWN_KEY: ${{ secrets.LWN_KEY }}
           HORIZON_WEBHOOK_URL: ${{ secrets.HORIZON_WEBHOOK_URL }}
           NO_COLOR: '1'
           COLUMNS: '180'
         run: |
-          : "${DEEPSEEK_API_KEY:?请添加 DEEPSEEK_API_KEY 仓库密钥}"
-          : "${HORIZON_WEBHOOK_URL:?请添加 HORIZON_WEBHOOK_URL 仓库密钥}"
+          : "${OPENAI_BASE_URL:?请设置 OPENAI_BASE_URL 仓库密钥}"
+          : "${OPENAI_API_KEY:?请设置 OPENAI_API_KEY 仓库密钥}"
+          : "${OPENAI_MODEL:?请设置 OPENAI_MODEL 或在手动运行时选择模型}"
+          : "${HORIZON_WEBHOOK_URL:?请设置 HORIZON_WEBHOOK_URL 仓库密钥}"
+          .venv/bin/python - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+          try:
+              url = urlsplit(os.environ["OPENAI_BASE_URL"].strip())
+              valid = (url.scheme == "https" and url.hostname and not url.username and not url.password
+                       and not url.query and not url.fragment
+                       and not url.path.rstrip("/").endswith(("/chat/completions", "/responses")))
+          except ValueError:
+              valid = False
+          if not valid:
+              raise SystemExit("请填写中转站的 HTTPS API 根地址，通常以 /v1 结尾。")
+          if not os.environ["OPENAI_MODEL"].strip():
+              raise SystemExit("模型 ID 不能为空。")
+          PY
+          export HORIZON_LWN_FEED="https://lwn.net/headlines/rss"
+          if [[ -n "$LWN_KEY" ]]; then
+            export HORIZON_LWN_FEED="https://lwn.net/headlines/full_text?key=$LWN_KEY"
+          fi
           hours=24
           if [[ "$MODE" == trial ]]; then hours=168; fi
           log="$RUNNER_TEMP/horizon.log"
           trap 'rm -f "$log"' EXIT
           if ! .venv/bin/horizon --hours "$hours" >"$log" 2>&1; then
-            echo "::error::Horizon 运行失败。请检查模型密钥、网络和账户额度。"
+            echo "::error::Horizon 运行失败。请检查中转站地址、模型 ID、JSON 模式支持与额度。"
             exit 1
           fi
           if ! grep -Eq 'Analysis[[:space:]]+[1-9][0-9,]* succeeded' "$log"; then
