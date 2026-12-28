@@ -16,7 +16,7 @@ on:
         type: string
         required: false
   schedule:
-    - cron: '37 23 * * *'  # 北京时间每天 07:37，需设置仓库变量 HORIZON_DAILY=true
+    - cron: '37 0 * * *'  # 北京时间每天 08:37，需设置仓库变量 HORIZON_DAILY=true
 
 permissions:
   contents: read
