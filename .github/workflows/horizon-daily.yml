@@ -107,7 +107,7 @@ jobs:
           print("离线请求验证通过，未调用真实模型或飞书。")
           PY
       - name: 单独验证中转站（不采集新闻，不发飞书）
-        if: env.MODE == 'relay' || (github.event_name == 'push' && github.event.before == 'ca18342c5bb13f81b7d043e914f43266aeee9867' && github.run_attempt == '1')
+        if: env.MODE == 'relay'
         timeout-minutes: 3
         shell: bash
         env:
@@ -141,19 +141,7 @@ jobs:
                       url.query or url.fragment or url.path.rstrip("/").endswith(("/chat/completions", "/responses"))):
                   stop("OPENAI_BASE_URL 应为 HTTPS API 根地址，通常以 /v1 结尾。")
               if not model:
-                  print("未设置 OPENAI_MODEL，尝试从中转站的可用模型中选择轻量模型，仅用于本次验证。", flush=True)
-                  async with httpx.AsyncClient(timeout=15, follow_redirects=False) as http:
-                      result = await http.get(base.rstrip("/") + "/models", headers={"Authorization": "Bearer " + key})
-                      if result.status_code != 200:
-                          stop(f"模型列表 HTTP {result.status_code}，请指定 OPENAI_MODEL。")
-                      ids = {row.get("id") for row in result.json()["data"]}
-                  model = next((m for m in ("gpt-4.1-nano", "gpt-4o-mini", "gpt-4.1-mini", "gpt-5-nano", "gpt-5-mini") if m in ids), None)
-                  if not model:
-                      stop("已获得模型列表，请指定 OPENAI_MODEL 后测试。")
-                  os.environ["OPENAI_MODEL"] = model
-                  print("本次临时模型", model, flush=True)
-              else:
-                  print("使用已配置的模型。", flush=True)
+                  stop("请设置 OPENAI_MODEL 或手动输入模型 ID。")
               cfg = StorageManager().load_config()
               client = OpenAIClient(cfg.ai)
               client.client = client.client.with_options(max_retries=0, timeout=45.0)
