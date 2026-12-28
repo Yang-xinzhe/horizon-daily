@@ -1,0 +1,101 @@
+name: Horizon Daily
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/horizon-daily.yml']
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check 只检查安装和配置，trial 试发一条，daily 运行完整日报"
+        type: choice
+        options: [check, trial, daily]
+        default: check
+        required: true
+  schedule:
+    - cron: '37 23 * * *'  # 北京时间每天 07:37，需设置仓库变量 HORIZON_DAILY=true
+
+permissions:
+  contents: read
+concurrency:
+  group: horizon-daily
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.HORIZON_DAILY == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MODE: ${{ github.event_name == 'schedule' && 'daily' || inputs.mode || 'check' }}
+    steps:
+      - name: 获取固定版本的 Horizon
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Thysrael/Horizon
+          ref: c9e1a7323492c549348db213dee7907b706620b4
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.11.26'
+          enable-cache: false
+      - name: 安装依赖
+        run: uv sync --locked
+      - name: 生成并验证中文日报配置
+        shell: bash
+        run: |
+          .venv/bin/python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from src.models import Config
+          mode = os.environ["MODE"]
+          if mode not in {"check", "trial", "daily"}:
+              raise SystemExit("无效的运行模式")
+          trial = mode == "trial"
+          config = json.loads(Path("data/config.github.json").read_text())
+          config["ai"].update(model="deepseek-flash", languages=["zh"], analysis_concurrency=2, enrichment_concurrency=2)
+          src = config["sources"]
+          hn = dict(src["hackernews"], fetch_top_stories=3 if trial else 12, min_score=0 if trial else 50)
+          config["sources"] = {
+              "hackernews": hn,
+              "github": [] if trial else [g for g in src["github"] if g["type"] == "repo_releases"],
+              "rss": [] if trial else [f for f in src["rss"] if f["name"] in {"vLLM Blog", "Semianalysis"}],
+          }
+          config["digest"]["max_items"] = 1 if trial else 6
+          if trial:
+              config["processing"]["profile_settings"]["tech-news"].update(threshold=0, topic_dedup=False)
+          Config.model_validate(config)
+          Path("data/config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2))
+          print("配置校验通过，模式", mode)
+          PY
+          .venv/bin/horizon --help >/dev/null
+      - name: 运行 Horizon 并核对飞书投递结果
+        if: env.MODE != 'check'
+        shell: bash
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          HORIZON_WEBHOOK_URL: ${{ secrets.HORIZON_WEBHOOK_URL }}
+          NO_COLOR: '1'
+          COLUMNS: '180'
+        run: |
+          : "${DEEPSEEK_API_KEY:?请添加 DEEPSEEK_API_KEY 仓库密钥}"
+          : "${HORIZON_WEBHOOK_URL:?请添加 HORIZON_WEBHOOK_URL 仓库密钥}"
+          hours=24
+          if [[ "$MODE" == trial ]]; then hours=168; fi
+          log="$RUNNER_TEMP/horizon.log"
+          trap 'rm -f "$log"' EXIT
+          if ! .venv/bin/horizon --hours "$hours" >"$log" 2>&1; then
+            echo "::error::Horizon 运行失败。请检查模型密钥、网络和账户额度。"
+            exit 1
+          fi
+          if ! grep -Eq 'Analysis[[:space:]]+[1-9][0-9,]* succeeded' "$log"; then
+            echo "::error::未成功分析任何条目，请检查数据源、模型和额度。"
+            exit 1
+          fi
+          if ! grep -Eq 'Delivery ZH[[:space:]]+Webhook 1/1' "$log"; then
+            echo "::error::未确认飞书卡片送达，请检查机器人地址和关键词设置。"
+            exit 1
+          fi
+          echo "已确认飞书接口接收中文日报。"
