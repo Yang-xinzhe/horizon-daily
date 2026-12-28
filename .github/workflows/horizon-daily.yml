@@ -209,12 +209,40 @@ jobs:
             echo "::error::Horizon 运行失败。请检查中转站地址、模型 ID、JSON 模式支持与额度。"
             exit 1
           fi
-          if ! grep -Eq 'Analysis[[:space:]]+[1-9][0-9,]* succeeded' "$log"; then
-            echo "::error::未成功分析任何条目，请检查数据源、模型和额度。"
-            exit 1
-          fi
-          if ! grep -Eq 'Delivery ZH[[:space:]]+Webhook 1/1' "$log"; then
-            echo "::error::未确认飞书卡片送达，请检查机器人地址和关键词设置。"
-            exit 1
-          fi
-          echo "已确认飞书接口接收中文日报。"
+          # 公开日志仅显示投递计数、错误类型和数字状态码。
+          .venv/bin/python - "$log" <<'PY'
+          import re, sys
+          from pathlib import Path
+          log = Path(sys.argv[1]).read_text(errors="replace")
+          log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+          def fail(reason):
+              raise SystemExit("::error::" + reason)
+
+          delivery = re.search(r"Delivery\s+ZH\s+Webhook\s+(\d+)/(\d+)", log)
+          sent = re.search(r"Webhook sent successfully \(status=(2\d\d)\)", log)
+          if delivery:
+              print("Webhook 送达计数", int(delivery[1]), "/", int(delivery[2]), flush=True)
+          if not delivery or delivery.groups() != ("1", "1"):
+              error = re.search(r"Feishu/Lark error \(code=(-?\d{1,10})\)", log)
+              if error:
+                  fail("飞书返回错误码 " + error[1])
+              http = re.search(r"Webhook [^()\n]{1,32}\(status=(\d{3})\)", log)
+              if http and not sent:
+                  fail("Webhook HTTP " + http[1])
+              for marker, reason in (
+                  ("Webhook URL is invalid", "地址校验失败"),
+                  ("Webhook connection failed", "网络连接失败"),
+                  ("Webhook request timed out", "请求超时，送达状态未知"),
+                  ("Webhook call failed unexpectedly", "调用异常"),
+                  ("Skipping ZH webhook notification", "语言过滤"),
+                  ("Webhook enabled but URL is empty", "地址为空"),
+              ):
+                  if marker in log:
+                      fail("Webhook " + reason)
+              if sent:
+                  fail("接口已报告成功，但汇总计数不符，请先检查群消息，避免重复发送。")
+              fail("未找到完整的中文推送回执。")
+          if not re.search(r"Analysis\s+[1-9][0-9,]* succeeded", log):
+              fail("飞书已接收，但未确认有分析成功的新闻。")
+          print("已确认飞书接口接收中文日报。")
+          PY
